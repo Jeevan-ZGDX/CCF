@@ -67,6 +67,100 @@ def test_committed_prefix_filename_rejects_invalid_ranges(filename: str):
         ccf.ledger.range_from_filename(filename)
 
 
+def test_committed_range_filename_and_directory_ignore(tmp_path):
+    """Committed-range files parse ranges cleanly and are ignored by Ledger()."""
+    name = "ledger_26-28.committed_range"
+    assert ccf.ledger.range_from_filename(name) == (26, 28)
+    assert not ccf.ledger.is_ledger_chunk_committed(name)
+    (tmp_path / name).write_bytes(b"")
+    assert len(ccf.ledger.Ledger([str(tmp_path)])) == 0
+    assert len(ccf.ledger.Ledger([str(tmp_path)], committed_only=False)) == 0
+
+
+def _make_test_chunk(path, start_seqno: int, end_seqno: int, salt: int = 0):
+    import struct
+
+    entries = bytearray()
+    positions = []
+    for seqno in range(start_seqno, end_seqno + 1):
+        positions.append(ccf.ledger.LEDGER_HEADER_SIZE + len(entries))
+        payload = b"\x00" * ccf.ledger.MIN_ENTRY_SIZE + struct.pack(
+            "<QB", seqno, (seqno ^ salt) & 0xFF
+        )
+        hdr_val = ccf.ledger.ENTRY_FORMAT_V1 | (len(payload) << 16)
+        hdr = struct.pack("<Q", hdr_val)
+        entries.extend(hdr)
+        entries.extend(payload)
+
+    pos_offset = ccf.ledger.LEDGER_HEADER_SIZE + len(entries)
+    data = (
+        struct.pack("<Q", pos_offset)
+        + bytes(entries)
+        + struct.pack(f"<{len(positions)}I", *positions)
+    )
+    path.write_bytes(data)
+    return data
+
+
+def test_reconstruct_committed_chunk_and_replace(tmp_path):
+    """Reconstructing 22-28 from 22-25 + 26-28 matches canonical 22-28 and replaces 22-25."""
+    import hashlib
+
+    expected_22_28 = _make_test_chunk(tmp_path / "expected.committed", 22, 28)
+    (tmp_path / "expected.committed").unlink()
+
+    chunk_22_25 = tmp_path / "ledger_22-25.committed"
+    _make_test_chunk(chunk_22_25, 22, 25)
+    chunk_26_28 = tmp_path / "ledger_26-28.committed_range"
+    _make_test_chunk(chunk_26_28, 26, 28)
+
+    out_path = tmp_path / "ledger_22-28.committed"
+    expected_sha = hashlib.sha256(expected_22_28).digest()
+
+    # Digest mismatch does not write output or remove 22-25
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        ccf.ledger.write_reconstructed_committed_chunk(
+            [str(chunk_22_25), str(chunk_26_28)],
+            22,
+            28,
+            str(out_path),
+            expected_sha256=b"\x00" * 32,
+            replace_paths=[str(chunk_22_25)],
+        )
+    assert chunk_22_25.exists()
+    assert not out_path.exists()
+
+    written = ccf.ledger.write_reconstructed_committed_chunk(
+        [str(chunk_22_25), str(chunk_26_28)],
+        22,
+        28,
+        str(out_path),
+        expected_sha256=expected_sha,
+        replace_paths=[str(chunk_22_25)],
+    )
+    assert written == expected_22_28
+    assert out_path.exists()
+    assert not chunk_22_25.exists()
+
+    parsed = ccf.ledger.LedgerChunk(
+        str(out_path), verification_level=ccf.ledger.VerificationLevel.OFFSETS
+    )
+    assert parsed.get_seqnos() == (22, 28)
+    assert len(parsed) == 7
+
+    # Conflicting overlap is rejected
+    conflict_24_26 = tmp_path / "ledger_24-26.committed"
+    _make_test_chunk(conflict_24_26, 24, 26, salt=1)
+    with pytest.raises(ValueError, match="Conflicting entry bytes"):
+        ccf.ledger.reconstruct_committed_chunk(
+            [str(out_path), str(conflict_24_26)], 22, 28
+        )
+
+    # Gap is rejected
+    with pytest.raises(ValueError, match="Missing seqno 27"):
+        ccf.ledger.reconstruct_committed_chunk([str(conflict_24_26)], 24, 27)
+
+
 @pytest.mark.parametrize(
     "filename, expected",
     [

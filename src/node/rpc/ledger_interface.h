@@ -55,6 +55,11 @@ namespace ccf
     virtual std::unique_ptr<AbstractCommittedLedgerPrefixReader>
     open_committed_ledger_prefix(size_t from, size_t to) = 0;
 
+    // Returns nullptr if this node cannot provide a synthetic chunk covering
+    // committed entries [from, to] without gaps or conflicting overlaps
+    virtual std::unique_ptr<AbstractCommittedLedgerPrefixReader>
+    open_committed_ledger_range(size_t from, size_t to) = 0;
+
     virtual size_t get_init_idx() = 0;
 
     virtual void shutdown() = 0;

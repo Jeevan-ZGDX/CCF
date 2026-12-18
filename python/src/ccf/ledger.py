@@ -42,6 +42,7 @@ SERVICE_INFO_TABLE_NAME = "public:ccf.gov.service.info"
 
 COMMITTED_FILE_SUFFIX = ".committed"
 COMMITTED_PREFIX_FILE_SUFFIX = ".committed_prefix"
+COMMITTED_RANGE_FILE_SUFFIX = ".committed_range"
 RECOVERY_FILE_SUFFIX = ".recovery"
 IGNORED_FILE_SUFFIX = ".ignored"
 
@@ -146,10 +147,10 @@ def unpack_array(buf: bytes, fmt: str) -> list[Any]:
     return ret
 
 
-# Ledger chunk names: ledger_<start>[-<end>][.committed|.committed_prefix][.recovery]
+# Ledger chunk names: ledger_<start>[-<end>][.committed|.committed_prefix|.committed_range][.recovery]
 _LEDGER_CHUNK_NAME = re.compile(
     r"ledger_(?P<start>\d+)(?:-(?P<end>\d+))?"
-    rf"(?P<suffix>{re.escape(COMMITTED_FILE_SUFFIX)}|{re.escape(COMMITTED_PREFIX_FILE_SUFFIX)})?"
+    rf"(?P<suffix>{re.escape(COMMITTED_FILE_SUFFIX)}|{re.escape(COMMITTED_PREFIX_FILE_SUFFIX)}|{re.escape(COMMITTED_RANGE_FILE_SUFFIX)})?"
     rf"(?P<recovery>{re.escape(RECOVERY_FILE_SUFFIX)})?",
     re.ASCII,
 )
@@ -169,9 +170,10 @@ def _parse_ledger_range(basename: str) -> tuple[int, int | None] | None:
     end = None if match["end"] is None else int(match["end"])
     if end is not None and end < start:
         return None
-    if match["suffix"] == COMMITTED_PREFIX_FILE_SUFFIX and (
-        start == 0 or end is None or match["recovery"] is not None
-    ):
+    if match["suffix"] in (
+        COMMITTED_PREFIX_FILE_SUFFIX,
+        COMMITTED_RANGE_FILE_SUFFIX,
+    ) and (start == 0 or end is None or match["recovery"] is not None):
         return None
     return (start, end)
 
@@ -1354,6 +1356,124 @@ class LedgerChunk:
     def get_seqnos(self):
         return self.start_seqno, self.end_seqno
 
+    def raw_entry_bytes(self, seqno: int) -> bytes:
+        """Return the raw framed bytes for a single sequence number in this chunk."""
+        if self.end_seqno is None or seqno < self.start_seqno or seqno > self.end_seqno:
+            raise IndexError(
+                f"Seqno {seqno} is outside chunk {self._filename} "
+                f"({self.start_seqno}-{self.end_seqno})"
+            )
+        offset_idx = seqno - self.start_seqno
+        start_pos = self._positions[offset_idx]
+        end_pos = (
+            self._positions[offset_idx + 1]
+            if offset_idx + 1 < len(self._positions)
+            else self._file_size
+        )
+        buf = self._file.clone(at_loc=start_pos)
+        return buf.read(end_pos - start_pos)
+
+
+def reconstruct_committed_chunk(
+    chunk_paths: list[str], start_seqno: int, end_seqno: int
+) -> bytes:
+    """Reconstruct a canonical committed chunk covering [start_seqno, end_seqno].
+
+    Preserves raw transaction bytes across input chunks and rebuilds only the
+    positions-offset header and uint32 offset table. Rejects gaps and
+    conflicting overlaps within [start_seqno, end_seqno].
+    """
+    if start_seqno < 1 or end_seqno < start_seqno:
+        raise ValueError(
+            f"Invalid seqno interval {start_seqno}-{end_seqno}: must satisfy 1 <= start <= end"
+        )
+
+    chunks = [
+        LedgerChunk(path, verification_level=VerificationLevel.OFFSETS)
+        for path in chunk_paths
+    ]
+    for chunk in chunks:
+        if not chunk.is_complete():
+            raise ValueError(
+                f"Cannot reconstruct from incomplete chunk {chunk.filename()}"
+            )
+
+    entries_bytes = bytearray()
+    positions: list[int] = []
+
+    for seqno in range(start_seqno, end_seqno + 1):
+        chosen_bytes: bytes | None = None
+        for chunk in chunks:
+            c_start, c_end = chunk.get_seqnos()
+            if c_end is not None and c_start <= seqno <= c_end:
+                entry = chunk.raw_entry_bytes(seqno)
+                if chosen_bytes is None:
+                    chosen_bytes = entry
+                elif entry != chosen_bytes:
+                    raise ValueError(
+                        f"Conflicting entry bytes at seqno {seqno} in {chunk.filename()}"
+                    )
+        if chosen_bytes is None:
+            raise ValueError(
+                f"Missing seqno {seqno} while reconstructing {start_seqno}-{end_seqno}"
+            )
+        positions.append(LEDGER_HEADER_SIZE + len(entries_bytes))
+        entries_bytes.extend(chosen_bytes)
+
+    positions_offset = LEDGER_HEADER_SIZE + len(entries_bytes)
+    if positions_offset > 0xFFFFFFFF:
+        raise ValueError(
+            f"Reconstructed chunk {start_seqno}-{end_seqno} exceeds 32-bit offset limit"
+        )
+
+    header = struct.pack("@Q", positions_offset)
+    positions_table = struct.pack(f"<{len(positions)}I", *positions)
+    return header + bytes(entries_bytes) + positions_table
+
+
+def write_reconstructed_committed_chunk(
+    chunk_paths: list[str],
+    start_seqno: int,
+    end_seqno: int,
+    output_path: str,
+    expected_sha256: bytes | None = None,
+    replace_paths: list[str] | None = None,
+) -> bytes:
+    """Reconstruct [start_seqno, end_seqno], verify its SHA-256 digest, and write atomically."""
+    reconstructed = reconstruct_committed_chunk(chunk_paths, start_seqno, end_seqno)
+    actual_sha256 = sha256(reconstructed).digest()
+    if expected_sha256 is not None and actual_sha256 != expected_sha256:
+        raise ValueError(
+            f"Reconstructed chunk {start_seqno}-{end_seqno} SHA-256 mismatch: "
+            f"expected {expected_sha256.hex()}, got {actual_sha256.hex()}"
+        )
+
+    out_dir = os.path.dirname(os.path.abspath(output_path))
+    tmp_path = f"{output_path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(reconstructed)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, output_path)
+        dir_fd = os.open(out_dir, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+    if replace_paths:
+        abs_output = os.path.abspath(output_path)
+        for old_path in replace_paths:
+            if os.path.abspath(old_path) != abs_output and os.path.exists(old_path):
+                os.unlink(old_path)
+
+    return reconstructed
+
 
 class ChunkIterator:
     _filenames: list[str]
@@ -1444,10 +1564,13 @@ class Ledger:
             if path.endswith(IGNORED_FILE_SUFFIX):
                 return
 
-            # Committed prefixes are synthetic downloads rather than physical
-            # ledger files. Like the node, never treat them as part of a ledger
-            # directory; read them individually with LedgerChunk instead.
-            if sanitised_path.endswith(COMMITTED_PREFIX_FILE_SUFFIX):
+            # Committed prefixes and committed ranges are synthetic downloads rather
+            # than physical ledger files. Like the node, never treat them as part
+            # of a ledger directory; read them individually with LedgerChunk
+            # instead.
+            if sanitised_path.endswith(
+                (COMMITTED_PREFIX_FILE_SUFFIX, COMMITTED_RANGE_FILE_SUFFIX)
+            ):
                 return
 
             if committed_only and not sanitised_path.endswith(COMMITTED_FILE_SUFFIX):

@@ -1,8 +1,10 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the Apache 2.0 License.
 
+import base64
 import copy
 import functools
+import hashlib
 import http
 import ipaddress
 import json
@@ -43,6 +45,20 @@ COMMITTED_PREFIX_FILE_SUFFIX = getattr(
     ".committed_prefix",
     # END SDK 7.0.18 compatibility.
 )
+COMMITTED_RANGE_FILE_SUFFIX = getattr(
+    ccf.ledger, "COMMITTED_RANGE_FILE_SUFFIX", ".committed_range"
+)
+
+
+def parse_sha256_repr_digest(header_value):
+    if not header_value:
+        return None
+    for entry in header_value.split(","):
+        entry = entry.strip()
+        if entry.startswith("sha-256=:") and entry.endswith(":"):
+            b64_digest = entry[len("sha-256=:") : -1]
+            return base64.b64decode(b64_digest)
+    return None
 
 
 class NodeNetworkState(Enum):
@@ -569,6 +585,120 @@ class Node:
 
             return 1
 
+    def download_ledger_range_with_resume(
+        self,
+        from_seqno,
+        to_seqno,
+        peer_nodes=None,
+        chunk_bytes=None,
+        allow_redirects=True,
+    ):
+        """Download /node/ledger_range?from=<from>&to=<to>, verifying Repr-Digest.
+
+        If peer_nodes has multiple nodes and chunk_bytes is set, partial byte-range
+        downloads may resume on another node only when the interval name, total
+        Content-Length, and full sha-256 Repr-Digest all match.
+        """
+        nodes = list(peer_nodes) if peer_nodes else [self]
+        expected_name = (
+            f"ledger_{from_seqno}-{to_seqno}{COMMITTED_RANGE_FILE_SUFFIX}"
+        )
+        locator = f"/node/ledger_range?from={from_seqno}&to={to_seqno}"
+
+        expected_length = None
+        expected_digest = None
+        buf = bytearray()
+        node_idx = 0
+
+        while node_idx < len(nodes):
+            target_node = nodes[node_idx]
+            with target_node.client(
+                interface_name=infra.interfaces.FILE_SERVING_RPC_INTERFACE
+            ) as c:
+                head_r = c.head(
+                    locator,
+                    allow_redirects=allow_redirects,
+                    headers={"want-repr-digest": "sha-256=1"},
+                )
+                if head_r.status_code != http.HTTPStatus.OK:
+                    node_idx += 1
+                    continue
+
+                chunk_name = os.path.basename(
+                    head_r.headers.get("x-ms-ccf-ledger-chunk-name", "")
+                )
+                total_len = int(head_r.headers["content-length"])
+                full_digest = parse_sha256_repr_digest(
+                    head_r.headers.get("repr-digest")
+                )
+                if chunk_name != expected_name or full_digest is None:
+                    raise ValueError(
+                        f"Unexpected metadata from {target_node.local_node_id}: "
+                        f"name={chunk_name}, digest={full_digest}"
+                    )
+
+                if expected_length is None:
+                    expected_length = total_len
+                    expected_digest = full_digest
+                elif total_len != expected_length or full_digest != expected_digest:
+                    raise ValueError(
+                        f"Cannot resume range {from_seqno}-{to_seqno} on node "
+                        f"{target_node.local_node_id}: metadata mismatch "
+                        f"(length {total_len} vs {expected_length}, "
+                        f"digest {full_digest.hex()} vs {expected_digest.hex()})"
+                    )
+
+                if chunk_bytes is None:
+                    get_r = c.get(
+                        locator,
+                        allow_redirects=allow_redirects,
+                        headers={"want-repr-digest": "sha-256=1"},
+                    )
+                    if get_r.status_code != http.HTTPStatus.OK:
+                        raise RuntimeError(
+                            f"Failed to download ledger range {from_seqno}-{to_seqno}: {get_r}"
+                        )
+                    buf = bytearray(get_r.body.data())
+                    break
+
+                offset = len(buf)
+                end_byte = min(offset + chunk_bytes - 1, expected_length - 1)
+                get_r = c.get(
+                    locator,
+                    allow_redirects=allow_redirects,
+                    headers={
+                        "range": f"bytes={offset}-{end_byte}",
+                        "want-repr-digest": "sha-256=1",
+                    },
+                )
+                if get_r.status_code != http.HTTPStatus.PARTIAL_CONTENT:
+                    raise RuntimeError(
+                        f"Expected 206 Partial Content for range {offset}-{end_byte}, got {get_r}"
+                    )
+                part_digest = parse_sha256_repr_digest(
+                    get_r.headers.get("repr-digest")
+                )
+                if part_digest != expected_digest:
+                    raise ValueError(
+                        f"Repr-Digest changed during resumed download of {from_seqno}-{to_seqno}"
+                    )
+                buf.extend(get_r.body.data())
+                if len(buf) >= expected_length:
+                    break
+                node_idx = (node_idx + 1) % len(nodes)
+
+        if expected_digest is None or len(buf) != expected_length:
+            raise RuntimeError(
+                f"Could not complete ledger range download {from_seqno}-{to_seqno}"
+            )
+        actual_digest = hashlib.sha256(buf).digest()
+        if actual_digest != expected_digest:
+            raise ValueError(
+                f"Full Repr-Digest mismatch for range {from_seqno}-{to_seqno}: "
+                f"expected {expected_digest.hex()}, got {actual_digest.hex()}"
+            )
+        return bytes(buf), expected_digest
+
     def _download_ledger(
         self,
         ledger_dir,
@@ -577,8 +707,18 @@ class Node:
         local_only=False,
         start_seqno=None,
         include_committed_prefix=False,
+        use_ledger_range=False,
     ):
         ledger_paths = []
+        existing_committed = {}
+        for existing_name in sorted(os.listdir(ledger_dir)):
+            if not ccf.ledger.is_ledger_chunk_committed(existing_name):
+                continue
+            s, e = ccf.ledger.range_from_filename(existing_name)
+            if e is not None:
+                path = os.path.join(ledger_dir, existing_name)
+                existing_committed[s] = (e, path)
+                ledger_paths.append(path)
 
         def save_chunk(response, requested_seqno):
             chunk_name = os.path.basename(
@@ -611,7 +751,10 @@ class Node:
                 >= start_seqno
             ):
                 ledger_paths.pop()
-            ledger_paths.append(chunk_path)
+            if chunk_path not in ledger_paths:
+                ledger_paths.append(chunk_path)
+            if ccf.ledger.is_ledger_chunk_committed(chunk_name):
+                existing_committed[start_seqno] = (end_seqno, chunk_path)
             return end_seqno
 
         if start_seqno is not None:
@@ -644,7 +787,78 @@ class Node:
                     # Treat that as the chunk being unavailable.
                     return None
 
+            def head_chunk(seqno, allow_redirects):
+                locator = f"/node/ledger_chunk?since={seqno}"
+                if include_committed_prefix:
+                    locator += "&include_committed_prefix=true"
+                try:
+                    return c.head(
+                        locator,
+                        allow_redirects=allow_redirects,
+                        headers={"want-repr-digest": "sha-256=1"},
+                    )
+                except (
+                    infra.clients.CCFConnectionException,
+                    infra.clients.CCFIOException,
+                ):
+                    return None
+
             while next_seqno <= target_seqno:
+                if use_ledger_range and not local_only:
+                    hr = head_chunk(next_seqno, True)
+                    if hr is not None and hr.status_code == http.HTTPStatus.OK:
+                        chunk_name = os.path.basename(
+                            hr.headers["x-ms-ccf-ledger-chunk-name"]
+                        )
+                        if ccf.ledger.is_ledger_chunk_committed(chunk_name):
+                            c_start, c_end = ccf.ledger.range_from_filename(chunk_name)
+                            local_match = existing_committed.get(c_start)
+                            if (
+                                c_end is not None
+                                and local_match is not None
+                                and local_match[0] < c_end
+                                and local_match[0] + 1 == next_seqno
+                            ):
+                                local_end, local_path = local_match
+                                expected_full_digest = parse_sha256_repr_digest(
+                                    hr.headers.get("repr-digest")
+                                )
+                                assert (
+                                    expected_full_digest is not None
+                                ), "Expected full Repr-Digest on HEAD"
+                                range_bytes, _ = self.download_ledger_range_with_resume(
+                                    next_seqno, c_end, allow_redirects=True
+                                )
+                                range_path = os.path.join(
+                                    ledger_dir,
+                                    f"ledger_{next_seqno}-{c_end}{COMMITTED_RANGE_FILE_SUFFIX}",
+                                )
+                                with open(range_path, "wb") as rf:
+                                    rf.write(range_bytes)
+                                try:
+                                    new_chunk_path = os.path.join(
+                                        ledger_dir, chunk_name
+                                    )
+                                    ccf.ledger.write_reconstructed_committed_chunk(
+                                        [local_path, range_path],
+                                        c_start,
+                                        c_end,
+                                        new_chunk_path,
+                                        expected_sha256=expected_full_digest,
+                                        replace_paths=[local_path],
+                                    )
+                                finally:
+                                    if os.path.exists(range_path):
+                                        os.unlink(range_path)
+                                ledger_paths = [
+                                    p for p in ledger_paths if p != local_path
+                                ]
+                                ledger_paths.append(new_chunk_path)
+                                existing_committed[c_start] = (c_end, new_chunk_path)
+                                next_seqno = c_end + 1
+                                end_time = time.time() + timeout
+                                continue
+
                 r = get_chunk(next_seqno, not local_only)
                 if (
                     local_only
@@ -708,6 +922,7 @@ class Node:
         local_only=False,
         start_seqno=None,
         include_committed_prefix=False,
+        use_ledger_range=False,
     ):
         with tempfile.TemporaryDirectory(
             prefix=f"{self.local_node_id}.ledger.downloaded.",
@@ -720,6 +935,7 @@ class Node:
                 local_only=local_only,
                 start_seqno=start_seqno,
                 include_committed_prefix=include_committed_prefix,
+                use_ledger_range=use_ledger_range,
             )
 
     @contextmanager

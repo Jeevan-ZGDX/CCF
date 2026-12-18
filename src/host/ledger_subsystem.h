@@ -369,6 +369,19 @@ namespace asynchost
         std::move(reader.value()));
     }
 
+    [[nodiscard]] std::unique_ptr<ccf::AbstractCommittedLedgerPrefixReader>
+    open_committed_ledger_range(size_t from, size_t to) override
+    {
+      auto reader = ledger.open_committed_ledger_range(from, to);
+      if (!reader.has_value())
+      {
+        return nullptr;
+      }
+
+      return std::make_unique<CommittedLedgerPrefixReader>(
+        std::move(reader.value()));
+    }
+
     [[nodiscard]] size_t get_init_idx() override
     {
       return ledger.get_init_idx();

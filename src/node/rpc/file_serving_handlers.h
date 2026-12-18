@@ -1108,6 +1108,173 @@ namespace ccf::node
           return reader->read(start, end);
         });
     }
+
+    static bool parse_required_seqno_query_param(
+      ccf::endpoints::ReadOnlyEndpointContext& ctx,
+      const http::ParsedQuery& parsed_query,
+      const char* param_key,
+      ccf::SeqNo& out)
+    {
+      if (!parsed_query.contains(param_key))
+      {
+        ctx.rpc_ctx->set_error(
+          HTTP_STATUS_BAD_REQUEST,
+          ccf::errors::InvalidQueryParameterValue,
+          std::format("Missing required query parameter '{}'", param_key));
+        return false;
+      }
+
+      std::string error_reason;
+      const auto value =
+        http::get_query_value_opt<ccf::SeqNo>(parsed_query, param_key, error_reason);
+      if (!value.has_value())
+      {
+        ctx.rpc_ctx->set_error(
+          HTTP_STATUS_BAD_REQUEST,
+          ccf::errors::InvalidQueryParameterValue,
+          std::move(error_reason));
+        return false;
+      }
+
+      out = value.value();
+      return true;
+    }
+
+    static void get_ledger_range(
+      ccf::endpoints::ReadOnlyEndpointContext& ctx,
+      ccf::AbstractNodeContext& node_context,
+      const char* from_param_key,
+      const char* to_param_key)
+    {
+      ccf::SeqNo from_idx = 0;
+      ccf::SeqNo to_idx = 0;
+      {
+        const auto parsed_query =
+          http::parse_query(ctx.rpc_ctx->get_request_query());
+        if (
+          !parse_required_seqno_query_param(
+            ctx, parsed_query, from_param_key, from_idx) ||
+          !parse_required_seqno_query_param(
+            ctx, parsed_query, to_param_key, to_idx))
+        {
+          return;
+        }
+      }
+
+      if (from_idx == 0 || to_idx < from_idx)
+      {
+        ctx.rpc_ctx->set_error(
+          HTTP_STATUS_BAD_REQUEST,
+          ccf::errors::InvalidQueryParameterValue,
+          std::format(
+            "Invalid ledger range: '{}' ({}) and '{}' ({}) must satisfy "
+            "1 <= {} <= {}",
+            from_param_key,
+            from_idx,
+            to_param_key,
+            to_idx,
+            from_param_key,
+            to_param_key));
+        return;
+      }
+
+      auto read_ledger_subsystem =
+        node_context.get_subsystem<ccf::AbstractLedgerSubsystemInterface>();
+      if (read_ledger_subsystem == nullptr)
+      {
+        ctx.rpc_ctx->set_error(
+          HTTP_STATUS_INTERNAL_SERVER_ERROR,
+          ccf::errors::InternalError,
+          "LedgerReadSubsystem is not available");
+        return;
+      }
+
+      const auto reader =
+        read_ledger_subsystem->open_committed_ledger_range(from_idx, to_idx);
+      if (reader != nullptr)
+      {
+        const auto chunk_name =
+          ccf::ledger::get_ledger_committed_range_file_name(from_idx, to_idx);
+        ctx.rpc_ctx->set_response_header(
+          ccf::http::headers::CCF_LEDGER_CHUNK_NAME, chunk_name);
+        ctx.rpc_ctx->set_response_header(
+          ccf::http::headers::CCF_LEDGER_CHUNK_KIND, "committed-range");
+        fill_range_response(
+          ctx, reader->size(), [&reader](size_t start, size_t end) {
+            return reader->read(start, end);
+          });
+        return;
+      }
+
+      auto node_operation = node_context.get_subsystem<AbstractNodeOperation>();
+      if (node_operation == nullptr)
+      {
+        ctx.rpc_ctx->set_error(
+          HTTP_STATUS_INTERNAL_SERVER_ERROR,
+          ccf::errors::InternalError,
+          "Unable to access NodeOperation subsystem");
+        return;
+      }
+
+      const auto redirect_to_node =
+        [&](const std::string& node_address, std::string&& reason) {
+          const auto location = std::format(
+            "https://{}/node/ledger_range?{}={}&{}={}",
+            node_address,
+            from_param_key,
+            from_idx,
+            to_param_key,
+            to_idx);
+          ctx.rpc_ctx->set_response_header(http::headers::LOCATION, location);
+          ctx.rpc_ctx->set_error(
+            HTTP_STATUS_TEMPORARY_REDIRECT,
+            ccf::errors::NodeCannotHandleRequest,
+            std::move(reason));
+        };
+
+      const size_t init_idx = read_ledger_subsystem->get_init_idx();
+      if (from_idx < init_idx)
+      {
+        auto address = get_redirect_address_for_next_node(
+          ctx, ctx.tx, node_context.get_node_id());
+        if (!address.has_value())
+        {
+          return;
+        }
+        redirect_to_node(
+          address.value(),
+          "Node does not have ledger range; redirecting to next node");
+        return;
+      }
+
+      if (!node_operation->can_replicate())
+      {
+        auto primary_id = node_operation->get_primary();
+        if (primary_id.has_value())
+        {
+          auto address =
+            get_redirect_address_for_node(ctx, ctx.tx, *primary_id);
+          if (address.has_value())
+          {
+            redirect_to_node(
+              address.value(),
+              std::format(
+                "Ledger range {}-{} not found locally; redirecting to primary",
+                from_idx,
+                to_idx));
+            return;
+          }
+        }
+      }
+
+      ctx.rpc_ctx->set_error(
+        HTTP_STATUS_NOT_FOUND,
+        ccf::errors::ResourceNotFound,
+        std::format(
+          "This node cannot provide committed ledger range {}-{}",
+          from_idx,
+          to_idx));
+    }
   } // namespace detail
 
   static void init_file_serving_handlers(
@@ -1337,6 +1504,73 @@ namespace ccf::node
         "Download a synthetic chunk containing only committed ledger entries. "
         "Supports HTTP Range and digest headers. The resource is not a "
         "canonical .committed ledger file and must not be used for recovery.")
+      .install();
+
+    static constexpr auto range_from_param_key = "from";
+    static constexpr auto range_to_param_key = "to";
+    auto get_ledger_range = [&](ccf::endpoints::ReadOnlyEndpointContext& ctx) {
+      detail::get_ledger_range(
+        ctx, node_context, range_from_param_key, range_to_param_key);
+    };
+    registry
+      .make_read_only_endpoint(
+        "/ledger_range", HTTP_HEAD, get_ledger_range, no_auth_required)
+      .set_redirection_strategy(endpoints::RedirectionStrategy::None)
+      .add_query_parameter<ccf::SeqNo>(
+        range_from_param_key, ccf::endpoints::RequiredParameter)
+      .add_query_parameter<ccf::SeqNo>(
+        range_to_param_key, ccf::endpoints::RequiredParameter)
+      .add_openapi_response(
+        HTTP_STATUS_OK, "Metadata for the requested committed ledger range.")
+      .add_openapi_response(
+        HTTP_STATUS_PARTIAL_CONTENT,
+        "Metadata for the requested byte range of the committed ledger range.")
+      .add_openapi_response(
+        HTTP_STATUS_NOT_MODIFIED,
+        "The requested committed ledger range has not changed.")
+      .add_openapi_response(
+        HTTP_STATUS_TEMPORARY_REDIRECT,
+        "Redirect to another node that may hold the requested range.")
+      .add_openapi_response(
+        HTTP_STATUS_NOT_FOUND,
+        "The requested committed ledger range is not available.")
+      .require_operator_feature(endpoints::OperatorFeature::LedgerChunkRead)
+      .set_openapi_summary("Committed ledger range metadata")
+      .set_openapi_description(
+        "Metadata about a synthetic chunk spanning an exact sequence-number "
+        "interval across committed ledger files. Supports HTTP Range and "
+        "digest headers. The resource is not a canonical .committed ledger "
+        "file.")
+      .install();
+    registry
+      .make_read_only_endpoint(
+        "/ledger_range", HTTP_GET, get_ledger_range, no_auth_required)
+      .set_redirection_strategy(endpoints::RedirectionStrategy::None)
+      .add_query_parameter<ccf::SeqNo>(
+        range_from_param_key, ccf::endpoints::RequiredParameter)
+      .add_query_parameter<ccf::SeqNo>(
+        range_to_param_key, ccf::endpoints::RequiredParameter)
+      .add_openapi_response<ds::openapi::Binary>(
+        HTTP_STATUS_OK, "The requested committed ledger range.")
+      .add_openapi_response<ds::openapi::Binary>(
+        HTTP_STATUS_PARTIAL_CONTENT,
+        "The requested byte range of the committed ledger range.")
+      .add_openapi_response(
+        HTTP_STATUS_NOT_MODIFIED,
+        "The requested committed ledger range has not changed.")
+      .add_openapi_response(
+        HTTP_STATUS_TEMPORARY_REDIRECT,
+        "Redirect to another node that may hold the requested range.")
+      .add_openapi_response(
+        HTTP_STATUS_NOT_FOUND,
+        "The requested committed ledger range is not available.")
+      .require_operator_feature(endpoints::OperatorFeature::LedgerChunkRead)
+      .set_openapi_summary("Download committed ledger range")
+      .set_openapi_description(
+        "Download a synthetic chunk spanning an exact sequence-number "
+        "interval across committed ledger files. Supports HTTP Range and "
+        "digest headers. The resource is not a canonical .committed ledger "
+        "file.")
       .install();
   }
 }

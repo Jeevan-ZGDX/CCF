@@ -5,6 +5,7 @@
 #include "ccf/crypto/hash_provider.h"
 #include "ccf/crypto/sha256_hash.h"
 #include "ds/time_bound_logger.h"
+#include "host/ledger.h"
 #include "ledger/filenames.h"
 #include "snapshots/filenames.h"
 #include "timer.h"
@@ -108,6 +109,211 @@ namespace asynchost
       }
 
       return hasher->finalise();
+    }
+
+    inline std::optional<ccf::crypto::Sha256Hash> hash_completed_chunk_reader(
+      const LedgerFile::CompletedChunkReader& reader)
+    {
+      auto hasher = ccf::crypto::make_incremental_sha256();
+      const auto total_size = reader.size();
+      size_t offset = 0;
+      while (offset < total_size)
+      {
+        const auto step = std::min(HASH_READ_CHUNK_SIZE, total_size - offset);
+        const auto chunk = reader.read(offset, offset + step);
+        if (!chunk.has_value() || chunk->size() != step)
+        {
+          return std::nullopt;
+        }
+        hasher->update_hash({chunk->data(), chunk->size()});
+        offset += step;
+      }
+      return hasher->finalise();
+    }
+
+    inline DigestCheckResult check_reconstructed_against_read_only_dirs(
+      const std::filesystem::path& local_path,
+      const std::vector<std::filesystem::path>& read_only_dirs,
+      std::optional<ccf::crypto::Sha256Hash>& local_hash,
+      const std::function<std::optional<DigestCheckResult>()>&
+        check_local_file_status)
+    {
+      namespace fs = std::filesystem;
+
+      const auto local_range =
+        ccf::ledger::get_ledger_committed_range_from_file_name(
+          local_path.filename().string());
+      if (!local_range.has_value())
+      {
+        return DigestCheckResult::no_match;
+      }
+
+      const auto [local_start, local_end] = local_range.value();
+
+      struct ArchiveCandidate
+      {
+        fs::path dir;
+        std::string file_name;
+        size_t start_idx;
+        size_t end_idx;
+      };
+      std::vector<ArchiveCandidate> candidates;
+
+      for (const auto& ro_dir : read_only_dirs)
+      {
+        std::error_code ec;
+        const auto dir_status = fs::status(ro_dir, ec);
+        if (ec || !fs::is_directory(dir_status))
+        {
+          continue;
+        }
+
+        for (const auto& entry : fs::directory_iterator(ro_dir, ec))
+        {
+          if (ec)
+          {
+            break;
+          }
+          std::error_code entry_ec;
+          if (!entry.is_regular_file(entry_ec))
+          {
+            continue;
+          }
+          const auto candidate_name = entry.path().filename().string();
+          const auto range =
+            ccf::ledger::get_ledger_committed_range_from_file_name(
+              candidate_name);
+          if (
+            !range.has_value() || range->second < local_start ||
+            range->first > local_end)
+          {
+            continue;
+          }
+
+          candidates.push_back(ArchiveCandidate{
+            .dir = ro_dir,
+            .file_name = candidate_name,
+            .start_idx = range->first,
+            .end_idx = range->second});
+        }
+      }
+
+      if (candidates.empty())
+      {
+        if (!local_hash.has_value())
+        {
+          const auto result = check_local_file_status();
+          if (result.has_value())
+          {
+            return result.value();
+          }
+        }
+        return DigestCheckResult::no_match;
+      }
+
+      // Check range coverage before opening files so obvious gaps skip file I/O.
+      size_t covered = local_start;
+      while (covered <= local_end)
+      {
+        size_t max_end = 0;
+        for (const auto& c : candidates)
+        {
+          if (c.start_idx <= covered && covered <= c.end_idx)
+          {
+            max_end = std::max(max_end, c.end_idx);
+          }
+        }
+        if (max_end < covered)
+        {
+          if (!local_hash.has_value())
+          {
+            const auto result = check_local_file_status();
+            if (result.has_value())
+            {
+              return result.value();
+            }
+          }
+          return DigestCheckResult::no_match;
+        }
+        covered = max_end + 1;
+      }
+
+      std::vector<std::shared_ptr<LedgerFile>> ledger_files;
+      ledger_files.reserve(candidates.size());
+      for (const auto& c : candidates)
+      {
+        try
+        {
+          ledger_files.push_back(
+            std::make_shared<LedgerFile>(c.dir, c.file_name));
+        }
+        catch (const std::exception& e)
+        {
+          LOG_FAIL_FMT(
+            "Failed to open archive ledger chunk {} in {}: {}. Skipping "
+            "deletion.",
+            c.file_name,
+            c.dir.string(),
+            e.what());
+          return DigestCheckResult::no_match;
+        }
+      }
+
+      const auto reader = Ledger::make_completed_chunk_reader_from_files(
+        local_start,
+        local_end,
+        ledger_files,
+        std::format(
+          "Reconstructing ledger chunk {} from archives",
+          local_path.filename().string()));
+      if (!reader.has_value())
+      {
+        LOG_FAIL_FMT(
+          "Could not reconstruct ledger chunk {} from read-only archives "
+          "(gap or conflicting overlap). Skipping deletion.",
+          local_path.filename().string());
+        return DigestCheckResult::no_match;
+      }
+
+      if (!local_hash.has_value())
+      {
+        local_hash = hash_file(local_path);
+        if (!local_hash.has_value())
+        {
+          const auto result = check_local_file_status();
+          if (result.has_value())
+          {
+            return result.value();
+          }
+          LOG_FAIL_FMT(
+            "Ledger chunk {} exists but could not be read, skipping deletion",
+            local_path.filename().string());
+          return DigestCheckResult::no_match;
+        }
+      }
+
+      const auto reconstructed_hash = hash_completed_chunk_reader(reader.value());
+      if (!reconstructed_hash.has_value())
+      {
+        LOG_FAIL_FMT(
+          "Failed to hash reconstructed ledger chunk {} from read-only "
+          "archives. Skipping deletion.",
+          local_path.filename().string());
+        return DigestCheckResult::no_match;
+      }
+
+      if (local_hash.value() == reconstructed_hash.value())
+      {
+        return DigestCheckResult::match_found;
+      }
+
+      LOG_FAIL_FMT(
+        "Ledger chunk {} reconstructed from read-only archives does not match "
+        "local digest (local: {}, reconstructed: {}). Skipping deletion.",
+        local_path.filename().string(),
+        local_hash.value().hex_str(),
+        reconstructed_hash.value().hex_str());
+      return DigestCheckResult::no_match;
     }
 
     inline DigestCheckResult check_digest_against_read_only_dirs(
@@ -225,15 +431,8 @@ namespace asynchost
         }
       }
 
-      if (!local_hash.has_value())
-      {
-        const auto result = check_local_file_status();
-        if (result.has_value())
-        {
-          return result.value();
-        }
-      }
-      return DigestCheckResult::no_match;
+      return check_reconstructed_against_read_only_dirs(
+        local_path, read_only_dirs, local_hash, check_local_file_status);
     }
 
     // Lists committed snapshots in the given directory. Returns them sorted

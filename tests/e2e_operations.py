@@ -1997,6 +1997,135 @@ def run_file_operations(args):
                 args.common_read_only_ledger_dir = None  # Reset for future tests
 
 
+def test_ledger_range_download(network, args):
+    primary, backups = network.find_nodes()
+    backup = backups[0]
+
+    # Create at least two committed chunks
+    first_txid = network.txs.issue(
+        network, number_txs=1, send_private=False, send_public=True
+    )
+    chunk_1_end = network.create_and_wait_for_ledger_chunk(primary)
+    second_txid = network.txs.issue(
+        network, number_txs=2, send_private=False, send_public=True
+    )
+    chunk_2_end = network.create_and_wait_for_ledger_chunk(primary)
+    assert chunk_2_end > chunk_1_end >= first_txid.seqno
+    assert second_txid.seqno > chunk_1_end
+
+    with primary.client(
+        interface_name=infra.interfaces.FILE_SERVING_RPC_INTERFACE
+    ) as c:
+        # Invalid query parameters return 400
+        for bad_query in (
+            "",
+            "?from=1",
+            "?to=2",
+            "?from=0&to=2",
+            "?from=5&to=3",
+        ):
+            r = c.get(f"/node/ledger_range{bad_query}", allow_redirects=False)
+            assert r.status_code == http.HTTPStatus.BAD_REQUEST, (bad_query, r)
+
+        # Unavailable future range returns 404
+        r = c.get(
+            f"/node/ledger_range?from={chunk_2_end + 100}&to={chunk_2_end + 105}",
+            allow_redirects=False,
+        )
+        assert r.status_code == http.HTTPStatus.NOT_FOUND, r
+
+        # Multi-chunk committed range across chunk_1 and chunk_2
+        range_from = first_txid.seqno
+        range_to = chunk_2_end
+        url = f"/node/ledger_range?from={range_from}&to={range_to}"
+        head_r = c.head(
+            url,
+            allow_redirects=False,
+            headers={"want-repr-digest": "sha-256=1"},
+        )
+        assert head_r.status_code == http.HTTPStatus.OK, head_r
+        assert head_r.headers["x-ms-ccf-ledger-chunk-kind"] == "committed-range", head_r
+        expected_name = (
+            f"ledger_{range_from}-{range_to}{infra.node.COMMITTED_RANGE_FILE_SUFFIX}"
+        )
+        assert head_r.headers["x-ms-ccf-ledger-chunk-name"] == expected_name, head_r
+        total_len = int(head_r.headers["content-length"])
+        etag = head_r.headers["etag"]
+
+        # If-None-Match returns 304
+        r_304 = c.get(
+            url, allow_redirects=False, headers={"if-none-match": etag}
+        )
+        assert r_304.status_code == http.HTTPStatus.NOT_MODIFIED, r_304
+
+        # Full GET matches HEAD Content-Length and Repr-Digest
+        get_r = c.get(
+            url,
+            allow_redirects=False,
+            headers={"want-repr-digest": "sha-256=1"},
+        )
+        assert get_r.status_code == http.HTTPStatus.OK, get_r
+        body = get_r.body.data()
+        assert len(body) == total_len
+        assert get_r.headers["repr-digest"] == head_r.headers["repr-digest"]
+
+    # Resumed byte-range download across primary and backup succeeds when
+    # interval, length, and full Repr-Digest match
+    backup.wait_for_ledger_chunk(chunk_2_end)
+    resumed_bytes, _ = primary.download_ledger_range_with_resume(
+        range_from,
+        range_to,
+        peer_nodes=[primary, backup],
+        chunk_bytes=max(1, total_len // 3),
+    )
+    assert resumed_bytes == body
+
+    # Verify opt-in reconstruction when local dir holds a shorter chunk (start..mid)
+    # and peer holds the full canonical chunk (start..end)
+    with primary.download_ledger(chunk_1_end, start_seqno=1) as full_paths:
+        target_chunk_path = full_paths[-1]
+        c_start, c_end = ccf.ledger.range_from_filename(target_chunk_path)
+        assert c_end is not None and c_end > c_start
+
+        mid = c_start + (c_end - c_start) // 2
+        with tempfile.TemporaryDirectory(dir=network.common_dir) as backup_dir:
+            for prior_path in full_paths[:-1]:
+                shutil.copy2(
+                    prior_path,
+                    os.path.join(backup_dir, os.path.basename(prior_path)),
+                )
+            shorter_name = f"ledger_{c_start}-{mid}.committed"
+            shorter_path = os.path.join(backup_dir, shorter_name)
+            short_bytes, _ = primary.download_ledger_range_with_resume(
+                c_start, mid
+            )
+            with open(shorter_path, "wb") as f:
+                f.write(short_bytes)
+
+            synced_paths = primary._download_ledger(
+                backup_dir,
+                chunk_2_end,
+                start_seqno=mid + 1,
+                use_ledger_range=True,
+            )
+            assert not os.path.exists(shorter_path), "Shorter chunk should be replaced"
+            expected_merged_path = os.path.join(
+                backup_dir, os.path.basename(target_chunk_path)
+            )
+            assert os.path.exists(expected_merged_path)
+            with open(target_chunk_path, "rb") as orig_f, open(
+                expected_merged_path, "rb"
+            ) as merged_f:
+                assert orig_f.read() == merged_f.read()
+
+            ledger = ccf.ledger.Ledger(
+                synced_paths,
+                committed_only=True,
+                verification_level=ccf.ledger.VerificationLevel.FULL,
+            )
+            assert ledger.last_committed_chunk_range[1] >= chunk_2_end
+
+
 def run_ledger_chunk_download(args):
     with (
         infra.consistency_trace.recording(args),
@@ -2016,6 +2145,7 @@ def run_ledger_chunk_download(args):
         test_ledger_chunk_repr_digest(network, args)
         test_ledger_chunk_redirect_recent(network, args)
         test_ledger_chunk_redirect_gap(network, args)
+        test_ledger_range_download(network, args)
 
 
 def run_committed_ledger_prefix_download(args):

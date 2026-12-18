@@ -3,7 +3,9 @@
 
 #include "ds/files.h"
 #include "ds/internal_logger.h"
+#include "ds/serialized.h"
 #include "host/files_cleanup_timer.h"
+#include "kv/serialised_entry_format.h"
 #include "ledger/filenames.h"
 
 #include <format>
@@ -48,6 +50,65 @@ static fs::path create_committed_chunk(
   auto name = std::format("ledger_{}-{}.committed", start_idx, end_idx);
   auto path = dir / name;
   write_file(path, content);
+  return path;
+}
+
+static fs::path create_real_committed_chunk(
+  const fs::path& dir,
+  size_t start_idx,
+  size_t end_idx,
+  uint8_t salt = 0)
+{
+  REQUIRE(start_idx >= 1);
+  REQUIRE(end_idx >= start_idx);
+
+  const auto entry_count = end_idx - start_idx + 1;
+  std::vector<uint8_t> entries;
+  std::vector<uint32_t> positions;
+  positions.reserve(entry_count);
+
+  for (size_t idx = start_idx; idx <= end_idx; ++idx)
+  {
+    positions.push_back(static_cast<uint32_t>(sizeof(size_t) + entries.size()));
+    std::vector<uint8_t> payload(sizeof(size_t) + 1);
+    {
+      auto* p = payload.data();
+      auto rem = payload.size();
+      serialized::write(p, rem, idx);
+      serialized::write(p, rem, static_cast<uint8_t>(salt ^ (idx & 0xffU)));
+    }
+    ccf::kv::SerialisedEntryHeader header{};
+    header.set_size(payload.size());
+    const auto old_size = entries.size();
+    entries.resize(old_size + ccf::kv::serialised_entry_header_size);
+    auto* hdr_out = entries.data() + old_size;
+    auto hdr_rem = ccf::kv::serialised_entry_header_size;
+    serialized::write(hdr_out, hdr_rem, header);
+    entries.insert(entries.end(), payload.begin(), payload.end());
+  }
+
+  const size_t positions_offset = sizeof(size_t) + entries.size();
+  std::vector<uint8_t> chunk(
+    positions_offset + positions.size() * sizeof(uint32_t));
+  {
+    auto* out = chunk.data();
+    auto rem = chunk.size();
+    serialized::write(out, rem, positions_offset);
+    serialized::write(out, rem, entries.data(), entries.size());
+    for (const auto pos : positions)
+    {
+      serialized::write(out, rem, pos);
+    }
+  }
+
+  const auto path =
+    dir / std::format("ledger_{}-{}.committed", start_idx, end_idx);
+  std::ofstream f(path, std::ios::binary);
+  REQUIRE(f.good());
+  f.write(
+    reinterpret_cast<const char*>(chunk.data()),
+    static_cast<std::streamsize>(chunk.size()));
+  REQUIRE(f.good());
   return path;
 }
 
@@ -1106,6 +1167,156 @@ TEST_CASE("is_ledger_file_name_ignored: detects ignored suffix")
 {
   CHECK(is_ledger_file_name_ignored("ledger_1-100.committed.ignored"));
   CHECK_FALSE(is_ledger_file_name_ignored("ledger_1-100.committed"));
+}
+
+TEST_CASE("committed range files are ignored by the host ledger")
+{
+  const auto range_name = get_ledger_committed_range_file_name(26, 28);
+  CHECK(range_name == "ledger_26-28.committed_range");
+  CHECK(is_ledger_file_name_committed_range(range_name));
+  CHECK(is_ledger_file_ignored(range_name));
+  CHECK_FALSE(is_ledger_file_name_committed(range_name));
+}
+
+TEST_CASE(
+  "cleanup_old_ledger_chunks: archived superset covers shorter local tail")
+{
+  auto tmp = make_unique_test_dir("test_ledger_cleanup_superset");
+  auto main_dir = tmp / "main";
+  auto ro_dir = tmp / "ro";
+  fs::create_directories(main_dir);
+  fs::create_directories(ro_dir);
+
+  auto local_22_25 = create_real_committed_chunk(main_dir, 22, 25);
+  auto local_60_71 = create_real_committed_chunk(main_dir, 60, 71);
+  create_real_committed_chunk(ro_dir, 22, 28);
+
+  CHECK(
+    check_digest_against_read_only_dirs(local_22_25, {ro_dir}) ==
+    DigestCheckResult::match_found);
+
+  cleanup_old_ledger_chunks(main_dir, {ro_dir}, 1);
+  auto remaining = find_committed_ledger_chunks(main_dir);
+  REQUIRE(remaining.size() == 1);
+  CHECK(remaining[0].second == local_60_71);
+
+  fs::remove_all(tmp);
+}
+
+TEST_CASE(
+  "cleanup_old_ledger_chunks: shorter archive does not cover longer local "
+  "chunk on its own")
+{
+  auto tmp = make_unique_test_dir("test_ledger_cleanup_reverse");
+  auto main_dir = tmp / "main";
+  auto ro_dir = tmp / "ro";
+  fs::create_directories(main_dir);
+  fs::create_directories(ro_dir);
+
+  auto local_22_28 = create_real_committed_chunk(main_dir, 22, 28);
+  create_real_committed_chunk(main_dir, 60, 71);
+  create_real_committed_chunk(ro_dir, 22, 25);
+
+  CHECK(
+    check_digest_against_read_only_dirs(local_22_28, {ro_dir}) ==
+    DigestCheckResult::no_match);
+
+  cleanup_old_ledger_chunks(main_dir, {ro_dir}, 1);
+  auto remaining = find_committed_ledger_chunks(main_dir);
+  REQUIRE(remaining.size() == 2);
+  CHECK(remaining[0].first == 22);
+  CHECK(remaining[1].first == 60);
+
+  fs::remove_all(tmp);
+}
+
+TEST_CASE(
+  "cleanup_old_ledger_chunks: split archives cover merged local chunk")
+{
+  auto tmp = make_unique_test_dir("test_ledger_cleanup_split_archive");
+  auto main_dir = tmp / "main";
+  auto ro_dir = tmp / "ro";
+  fs::create_directories(main_dir);
+  fs::create_directories(ro_dir);
+
+  auto local_22_28 = create_real_committed_chunk(main_dir, 22, 28);
+  create_real_committed_chunk(ro_dir, 22, 25);
+  create_real_committed_chunk(ro_dir, 26, 28);
+
+  CHECK(
+    check_digest_against_read_only_dirs(local_22_28, {ro_dir}) ==
+    DigestCheckResult::match_found);
+
+  fs::remove_all(tmp);
+}
+
+TEST_CASE(
+  "cleanup_old_ledger_chunks: rejects archive gaps and conflicting overlaps")
+{
+  auto tmp = make_unique_test_dir("test_ledger_cleanup_reject");
+  auto main_dir = tmp / "main";
+  auto ro_dir1 = tmp / "ro1";
+  auto ro_dir2 = tmp / "ro2";
+  fs::create_directories(main_dir);
+  fs::create_directories(ro_dir1);
+  fs::create_directories(ro_dir2);
+
+  SUBCASE("gap within requested interval")
+  {
+    auto local_22_28 = create_real_committed_chunk(main_dir, 22, 28);
+    create_real_committed_chunk(ro_dir1, 22, 24);
+    create_real_committed_chunk(ro_dir1, 26, 28);
+
+    CHECK(
+      check_digest_against_read_only_dirs(local_22_28, {ro_dir1}) ==
+      DigestCheckResult::no_match);
+  }
+
+  SUBCASE("conflicting overlap in read-only archives")
+  {
+    auto local_22_25 = create_real_committed_chunk(main_dir, 22, 25, 0);
+    create_real_committed_chunk(ro_dir1, 22, 28, 0);
+    create_real_committed_chunk(ro_dir2, 22, 24, 1);
+
+    CHECK(
+      check_digest_against_read_only_dirs(local_22_25, {ro_dir1, ro_dir2}) ==
+      DigestCheckResult::no_match);
+  }
+
+  SUBCASE("consistent overlap across read-only archives succeeds")
+  {
+    auto local_22_28 = create_real_committed_chunk(main_dir, 22, 28, 0);
+    create_real_committed_chunk(ro_dir1, 22, 26, 0);
+    create_real_committed_chunk(ro_dir2, 24, 28, 0);
+
+    CHECK(
+      check_digest_against_read_only_dirs(local_22_28, {ro_dir1, ro_dir2}) ==
+      DigestCheckResult::match_found);
+  }
+
+  fs::remove_all(tmp);
+}
+
+TEST_CASE(
+  "cleanup_old_ledger_chunks: snapshot watermark protects covered shorter tail")
+{
+  auto tmp = make_unique_test_dir("test_ledger_cleanup_watermark_superset");
+  auto main_dir = tmp / "main";
+  auto ro_dir = tmp / "ro";
+  fs::create_directories(main_dir);
+  fs::create_directories(ro_dir);
+
+  create_real_committed_chunk(main_dir, 22, 25);
+  create_real_committed_chunk(main_dir, 60, 71);
+  create_real_committed_chunk(ro_dir, 22, 28);
+
+  cleanup_old_ledger_chunks(main_dir, {ro_dir}, 1, 25);
+  auto remaining = find_committed_ledger_chunks(main_dir);
+  REQUIRE(remaining.size() == 2);
+  CHECK(remaining[0].first == 22);
+  CHECK(remaining[1].first == 60);
+
+  fs::remove_all(tmp);
 }
 
 int main(int argc, char** argv)

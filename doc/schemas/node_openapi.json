@@ -1496,6 +1496,114 @@
         }
       ]
     },
+    "/node/ledger_range": {
+      "get": {
+        "description": "Download a synthetic chunk spanning an exact sequence-number interval across committed ledger files. Supports HTTP Range and digest headers. The resource is not a canonical .committed ledger file.",
+        "operationId": "GetNodeLedgerRange",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "from",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/uint64"
+            }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/uint64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/Binary"
+                }
+              }
+            },
+            "description": "The requested committed ledger range."
+          },
+          "206": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/Binary"
+                }
+              }
+            },
+            "description": "The requested byte range of the committed ledger range."
+          },
+          "304": {
+            "description": "The requested committed ledger range has not changed."
+          },
+          "307": {
+            "description": "Redirect to another node that may hold the requested range."
+          },
+          "404": {
+            "description": "The requested committed ledger range is not available."
+          },
+          "default": {
+            "$ref": "#/components/responses/default"
+          }
+        },
+        "summary": "Download committed ledger range",
+        "x-ccf-forwarding": {
+          "$ref": "#/components/x-ccf-forwarding/never"
+        }
+      },
+      "head": {
+        "description": "Metadata about a synthetic chunk spanning an exact sequence-number interval across committed ledger files. Supports HTTP Range and digest headers. The resource is not a canonical .committed ledger file.",
+        "operationId": "HeadNodeLedgerRange",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "from",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/uint64"
+            }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/uint64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Metadata for the requested committed ledger range."
+          },
+          "206": {
+            "description": "Metadata for the requested byte range of the committed ledger range."
+          },
+          "304": {
+            "description": "The requested committed ledger range has not changed."
+          },
+          "307": {
+            "description": "Redirect to another node that may hold the requested range."
+          },
+          "404": {
+            "description": "The requested committed ledger range is not available."
+          },
+          "default": {
+            "$ref": "#/components/responses/default"
+          }
+        },
+        "summary": "Committed ledger range metadata",
+        "x-ccf-forwarding": {
+          "$ref": "#/components/x-ccf-forwarding/never"
+        }
+      }
+    },
     "/node/metrics": {
       "get": {
         "operationId": "GetNodeMetrics",

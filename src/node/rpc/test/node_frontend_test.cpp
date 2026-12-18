@@ -1072,6 +1072,12 @@ namespace
       return nullptr;
     }
 
+    std::unique_ptr<ccf::AbstractCommittedLedgerPrefixReader>
+    open_committed_ledger_range(size_t, size_t) override
+    {
+      return nullptr;
+    }
+
     size_t get_init_idx() override
     {
       return 0;
@@ -2822,6 +2828,208 @@ TEST_CASE(
       }
     }
   }
+}
+
+TEST_CASE(
+  "Ledger range handler validates parameters, serves intervals, and redirects")
+{
+  class FakeRangeReader : public ccf::AbstractCommittedLedgerPrefixReader
+  {
+    std::vector<uint8_t> data;
+
+  public:
+    explicit FakeRangeReader(std::vector<uint8_t> data_) :
+      data(std::move(data_))
+    {}
+
+    [[nodiscard]] size_t size() const override
+    {
+      return data.size();
+    }
+
+    [[nodiscard]] std::optional<std::vector<uint8_t>> read(
+      size_t start, size_t end) const override
+    {
+      if (start > end || end > data.size())
+      {
+        return std::nullopt;
+      }
+      return std::vector<uint8_t>(data.begin() + start, data.begin() + end);
+    }
+  };
+
+  class RangeLedgerSubsystem : public RecordingLedgerSubsystem
+  {
+  public:
+    size_t init_idx = 1;
+    std::optional<std::pair<size_t, size_t>> available_range;
+    std::vector<uint8_t> payload;
+
+    std::unique_ptr<ccf::AbstractCommittedLedgerPrefixReader>
+    open_committed_ledger_range(size_t from, size_t to) override
+    {
+      if (
+        available_range.has_value() && available_range->first == from &&
+        available_range->second == to)
+      {
+        return std::make_unique<FakeRangeReader>(payload);
+      }
+      return nullptr;
+    }
+
+    size_t get_init_idx() override
+    {
+      return init_idx;
+    }
+  };
+
+  NetworkState network;
+  network.tables->set_encryptor(std::make_shared<ccf::kv::NullTxEncryptor>());
+  auto tx = network.tables->create_tx();
+  auto nodes = tx.rw(network.nodes);
+  const auto self_id = ccf::NodeId("self_node");
+  const auto primary_id = ccf::kv::test::PrimaryNodeId;
+  const auto peer_id = ccf::NodeId("z_peer_node");
+  ccf::NodeInfo self_info{};
+  self_info.rpc_interfaces["iface"] = ccf::NodeInfo::RpcInterface{
+    .bind_address = "127.0.0.1:8000", .published_address = "127.0.0.1:8000"};
+  ccf::NodeInfo primary_info{};
+  primary_info.rpc_interfaces["iface"] = ccf::NodeInfo::RpcInterface{
+    .bind_address = "127.0.0.2:8000", .published_address = "127.0.0.2:8000"};
+  ccf::NodeInfo peer_info{};
+  peer_info.rpc_interfaces["iface"] = ccf::NodeInfo::RpcInterface{
+    .bind_address = "127.0.0.3:8000", .published_address = "127.0.0.3:8000"};
+  nodes->put(self_id, self_info);
+  nodes->put(primary_id, primary_info);
+  nodes->put(peer_id, peer_info);
+  REQUIRE(tx.commit() == ccf::kv::CommitResult::SUCCESS);
+
+  class RangeNodeContext : public ccf::AbstractNodeContext
+  {
+    ccf::NodeId id;
+
+  public:
+    std::shared_ptr<StubNodeOperation> node_op =
+      std::make_shared<StubNodeOperation>();
+    std::shared_ptr<RangeLedgerSubsystem> ledger =
+      std::make_shared<RangeLedgerSubsystem>();
+
+    explicit RangeNodeContext(ccf::NodeId id_) : id(std::move(id_))
+    {
+      install_subsystem(node_op);
+      install_subsystem(ledger);
+    }
+
+    [[nodiscard]] ccf::NodeId get_node_id() const override
+    {
+      return id;
+    }
+  };
+
+  RangeNodeContext context(self_id);
+  const std::vector<uint8_t> sample_bytes{'A', 'B', 'C', 'D', 'E', 'F'};
+  context.ledger->available_range = std::pair{size_t{26}, size_t{28}};
+  context.ledger->payload = sample_bytes;
+
+  auto call_handler = [&](
+                        const std::string& path,
+                        llhttp_method verb = HTTP_GET,
+                        const ccf::http::HeaderMap& headers = {}) {
+    ::http::Request req(path, verb);
+    for (const auto& [k, v] : headers)
+    {
+      req.set_header(k, v);
+    }
+    auto session = std::make_shared<ccf::SessionContext>(
+      ccf::InvalidSessionId, std::vector<uint8_t>{});
+    session->interface_id = "iface";
+    auto rpc_ctx = ccf::make_rpc_context(session, req.build_request());
+    auto ro_tx = network.tables->create_read_only_tx();
+    ccf::endpoints::ReadOnlyEndpointContext ctx(rpc_ctx, ro_tx);
+    ccf::node::detail::get_ledger_range(ctx, context, "from", "to");
+    return rpc_ctx;
+  };
+
+  // Parameter validation
+  CHECK(
+    call_handler("/node/ledger_range")->get_response_status() ==
+    HTTP_STATUS_BAD_REQUEST);
+  CHECK(
+    call_handler("/node/ledger_range?from=26")->get_response_status() ==
+    HTTP_STATUS_BAD_REQUEST);
+  CHECK(
+    call_handler("/node/ledger_range?from=0&to=2")->get_response_status() ==
+    HTTP_STATUS_BAD_REQUEST);
+  CHECK(
+    call_handler("/node/ledger_range?from=29&to=28")->get_response_status() ==
+    HTTP_STATUS_BAD_REQUEST);
+
+  // Successful GET & HEAD with Want-Repr-Digest and Range
+  {
+    const auto head_r = call_handler(
+      "/node/ledger_range?from=26&to=28",
+      HTTP_HEAD,
+      {{ccf::http::headers::WANT_REPR_DIGEST, "sha-256=1"}});
+    CHECK(head_r->get_response_status() == HTTP_STATUS_OK);
+    const auto& hdrs = head_r->get_response_headers();
+    CHECK(
+      hdrs.at(ccf::http::headers::CCF_LEDGER_CHUNK_NAME) ==
+      "ledger_26-28.committed_range");
+    CHECK(
+      hdrs.at(ccf::http::headers::CCF_LEDGER_CHUNK_KIND) == "committed-range");
+    CHECK(
+      hdrs.at(ccf::http::headers::CONTENT_LENGTH) ==
+      std::to_string(sample_bytes.size()));
+    CHECK(
+      hdrs.at(ccf::http::headers::REPR_DIGEST) ==
+      ccf::node::format_repr_digest(
+        "sha-256",
+        ccf::crypto::MDType::SHA256,
+        sample_bytes.data(),
+        sample_bytes.size()));
+    CHECK(head_r->get_response_body().empty());
+
+    const auto part_r = call_handler(
+      "/node/ledger_range?from=26&to=28",
+      HTTP_GET,
+      {{ccf::http::headers::RANGE, "bytes=1-3"},
+       {ccf::http::headers::WANT_REPR_DIGEST, "sha-256=1"}});
+    CHECK(part_r->get_response_status() == HTTP_STATUS_PARTIAL_CONTENT);
+    CHECK(
+      part_r->get_response_body() ==
+      std::vector<uint8_t>{'B', 'C', 'D'});
+    CHECK(
+      part_r->get_response_headers().at(ccf::http::headers::REPR_DIGEST) ==
+      hdrs.at(ccf::http::headers::REPR_DIGEST));
+  }
+
+  // Redirect to next node when from < init_idx
+  context.ledger->init_idx = 60;
+  {
+    const auto redir = call_handler("/node/ledger_range?from=26&to=28");
+    CHECK(redir->get_response_status() == HTTP_STATUS_TEMPORARY_REDIRECT);
+    CHECK(
+      redir->get_response_headers().at(ccf::http::headers::LOCATION) ==
+      "https://127.0.0.3:8000/node/ledger_range?from=26&to=28");
+  }
+
+  // Redirect to primary when lagging backup (!can_replicate)
+  context.ledger->init_idx = 1;
+  context.ledger->available_range.reset();
+  context.node_op->can_replicate_result = false;
+  {
+    const auto redir = call_handler("/node/ledger_range?from=26&to=28");
+    CHECK(redir->get_response_status() == HTTP_STATUS_TEMPORARY_REDIRECT);
+    CHECK(
+      redir->get_response_headers().at(ccf::http::headers::LOCATION) ==
+      "https://127.0.0.2:8000/node/ledger_range?from=26&to=28");
+  }
+
+  // 404 when primary has no range
+  context.node_op->can_replicate_result = true;
+  CHECK(
+    call_handler("/node/ledger_range?from=26&to=28")->get_response_status() ==
+    HTTP_STATUS_NOT_FOUND);
 }
 
 int main(int argc, char** argv)

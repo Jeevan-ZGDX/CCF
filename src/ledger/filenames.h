@@ -17,6 +17,7 @@ namespace ccf::ledger
 
   static constexpr auto ledger_committed_suffix = ".committed";
   static constexpr auto ledger_committed_prefix_suffix = ".committed_prefix";
+  static constexpr auto ledger_committed_range_suffix = ".committed_range";
   static constexpr auto ledger_start_idx_delimiter = "_";
   static constexpr auto ledger_last_idx_delimiter = "-";
   static constexpr auto ledger_recovery_file_suffix = ".recovery";
@@ -121,6 +122,24 @@ namespace ccf::ledger
     return file_name.ends_with(ledger_committed_prefix_suffix);
   }
 
+  static inline bool is_ledger_file_name_committed_range(
+    const std::string& file_name)
+  {
+    return file_name.ends_with(ledger_committed_range_suffix);
+  }
+
+  static inline std::string get_ledger_committed_range_file_name(
+    size_t start_idx, size_t end_idx)
+  {
+    return std::format(
+      "ledger{}{}{}{}{}",
+      ledger_start_idx_delimiter,
+      start_idx,
+      ledger_last_idx_delimiter,
+      end_idx,
+      ledger_committed_range_suffix);
+  }
+
   // Inclusive range of sequence numbers covered by a committed ledger prefix
   struct CommittedLedgerPrefixRange
   {
@@ -169,7 +188,8 @@ namespace ccf::ledger
     // Catch-all for all files that should be ignored
     return is_ledger_file_name_recovery(file_name) ||
       is_ledger_file_name_ignored(file_name) ||
-      is_ledger_file_name_committed_prefix(file_name);
+      is_ledger_file_name_committed_prefix(file_name) ||
+      is_ledger_file_name_committed_range(file_name);
   }
 
   static inline fs::path remove_suffix(

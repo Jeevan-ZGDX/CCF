@@ -3859,6 +3859,151 @@ TEST_CASE("Typed ledger read callbacks cannot resubmit during shutdown")
   REQUIRE_FALSE(callback_ran);
 }
 
+TEST_CASE("CompletedChunkReader serves intervals across multiple committed files")
+{
+  auto main_dir_guard = AutoDeleteFolder(ledger_dir);
+  auto ro_dir_guard = AutoDeleteFolder(ledger_dir_read_only);
+
+  // Write 3 committed chunks: 1-3, 4-6, 7-10 with identical flags=0 entries
+  {
+    Ledger ledger(ledger_dir);
+    for (size_t i = 1; i <= 10; ++i)
+    {
+      auto entry = make_ledger_entry(i);
+      REQUIRE(ledger.write_entry(entry.data(), entry.size(), true) == i);
+      if (i == 3 || i == 6 || i == 10)
+      {
+        ledger.truncate(i, true);
+      }
+    }
+    ledger.commit(10);
+    REQUIRE(ledger.is_in_committed_file(10));
+  }
+
+  // Build an independent single-chunk reference for [2, 8]
+  std::vector<uint8_t> expected_chunk;
+  {
+    const auto ref_dir = fs::path("ledger_ref_dir");
+    auto ref_guard = AutoDeleteFolder(ref_dir);
+    Ledger ref_ledger(ref_dir);
+    for (size_t i = 2; i <= 8; ++i)
+    {
+      auto entry = make_ledger_entry(i);
+      REQUIRE(ref_ledger.write_entry(entry.data(), entry.size(), true) == i - 1);
+    }
+    ref_ledger.commit(7);
+    auto reader = ref_ledger.open_committed_ledger_prefix(1, 7);
+    REQUIRE(reader.has_value());
+    auto bytes = reader->read(0, reader->size());
+    REQUIRE(bytes.has_value());
+    expected_chunk = std::move(bytes.value());
+  }
+
+  Ledger ledger(ledger_dir);
+  ccf::tasks::JobBoard job_board;
+  LedgerSubsystem subsystem(ledger, 1024, job_board);
+
+  // Multi-file interval [2, 8] matches the contiguous reference chunk byte for byte
+  auto range_reader = ledger.open_committed_ledger_range(2, 8);
+  REQUIRE(range_reader.has_value());
+  auto full_bytes = range_reader->read(0, range_reader->size());
+  REQUIRE(full_bytes.has_value());
+  REQUIRE(full_bytes.value() == expected_chunk);
+
+  // Partial reads across header, multiple file segments, and positions table
+  for (size_t split = 1; split < range_reader->size(); split += 7)
+  {
+    auto left = range_reader->read(0, split);
+    auto right = range_reader->read(split, range_reader->size());
+    REQUIRE(left.has_value());
+    REQUIRE(right.has_value());
+    std::vector<uint8_t> combined = std::move(left.value());
+    combined.insert(combined.end(), right->begin(), right->end());
+    REQUIRE(combined == expected_chunk);
+  }
+
+  // Subsystem interface also exposes open_committed_ledger_range
+  auto sub_reader = subsystem.open_committed_ledger_range(2, 8);
+  REQUIRE(sub_reader != nullptr);
+  REQUIRE(sub_reader->size() == expected_chunk.size());
+  REQUIRE(sub_reader->read(0, sub_reader->size()) == expected_chunk);
+
+  // Invalid bounds or out-of-range queries are rejected
+  REQUIRE_FALSE(ledger.open_committed_ledger_range(0, 3).has_value());
+  REQUIRE_FALSE(ledger.open_committed_ledger_range(5, 4).has_value());
+  REQUIRE_FALSE(ledger.open_committed_ledger_range(5, 11).has_value());
+  REQUIRE(subsystem.open_committed_ledger_range(5, 11) == nullptr);
+
+  // Gap inside requested interval is rejected
+  REQUIRE(fs::remove(fs::path(ledger_dir) / "ledger_4-6.committed"));
+  REQUIRE_FALSE(ledger.open_committed_ledger_range(2, 8).has_value());
+}
+
+TEST_CASE(
+  "open_committed_ledger_range rejects conflicting overlaps and accepts "
+  "consistent overlaps")
+{
+  auto main_dir_guard = AutoDeleteFolder(ledger_dir);
+  auto ro_dir_guard = AutoDeleteFolder(ledger_dir_read_only);
+
+  // Main dir: committed 1-3 (closed via chunk boundary without flag difference)
+  {
+    Ledger ledger(ledger_dir);
+    for (size_t i = 1; i <= 3; ++i)
+    {
+      auto entry = make_ledger_entry(i);
+      REQUIRE(ledger.write_entry(entry.data(), entry.size(), true) == i);
+    }
+    ledger.truncate(3, true);
+    ledger.commit(3);
+  }
+
+  // Read-only dir: committed 1-5 matching entries 1-3
+  {
+    Ledger ro_ledger(ledger_dir_read_only);
+    for (size_t i = 1; i <= 5; ++i)
+    {
+      auto entry = make_ledger_entry(i);
+      REQUIRE(ro_ledger.write_entry(entry.data(), entry.size(), true) == i);
+    }
+    ro_ledger.truncate(5, true);
+    ro_ledger.commit(5);
+  }
+
+  {
+    Ledger ledger(ledger_dir, ledger_max_read_cache_files_default, {ledger_dir_read_only});
+    auto reader = ledger.open_committed_ledger_range(1, 5);
+    REQUIRE(reader.has_value());
+    auto bytes = reader->read(0, reader->size());
+    REQUIRE(bytes.has_value());
+    const auto expected =
+      files::slurp((fs::path(ledger_dir_read_only) / "ledger_1-5.committed").string());
+    REQUIRE(bytes.value() == expected);
+  }
+
+  // Replace read-only dir with conflicting entry 2
+  fs::remove_all(ledger_dir_read_only);
+  fs::create_directories(ledger_dir_read_only);
+  {
+    Ledger ro_ledger(ledger_dir_read_only);
+    for (size_t i = 1; i <= 5; ++i)
+    {
+      auto entry = make_ledger_entry(
+        i,
+        (i == 2) ? std::to_underlying(ccf::kv::FORCE_LEDGER_CHUNK_BEFORE) :
+        (i == 5) ? std::to_underlying(ccf::kv::FORCE_LEDGER_CHUNK_AFTER) :
+                   uint8_t{0});
+      REQUIRE(ro_ledger.write_entry(entry.data(), entry.size(), true) == i);
+    }
+    ro_ledger.commit(5);
+  }
+
+  {
+    Ledger ledger(ledger_dir, ledger_max_read_cache_files_default, {ledger_dir_read_only});
+    REQUIRE_FALSE(ledger.open_committed_ledger_range(1, 5).has_value());
+  }
+}
+
 int main(int argc, char** argv)
 {
   ccf::logger::config::default_init();

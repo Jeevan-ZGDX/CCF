@@ -27,6 +27,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <system_error>
 #include <tuple>
@@ -463,6 +464,16 @@ namespace asynchost
       std::ignore = close();
     }
 
+    [[nodiscard]] const fs::path& get_dir() const
+    {
+      return dir;
+    }
+
+    [[nodiscard]] const fs::path& get_file_name() const
+    {
+      return file_name;
+    }
+
     [[nodiscard]] size_t get_start_idx() const
     {
       return start_idx;
@@ -491,6 +502,66 @@ namespace asynchost
     [[nodiscard]] bool is_recovery() const
     {
       return recovery;
+    }
+
+    [[nodiscard]] bool has_valid_committed_positions() const
+    {
+      if (!committed || !completed || recovery || file == nullptr)
+      {
+        return false;
+      }
+
+      if (start_idx == 0 || positions.empty())
+      {
+        return false;
+      }
+
+      if (total_len < sizeof(positions_offset_header_t))
+      {
+        return false;
+      }
+
+      const auto filename_range =
+        ccf::ledger::get_ledger_committed_range_from_file_name(
+          file_name.string());
+      if (
+        !filename_range.has_value() || filename_range->first != start_idx ||
+        filename_range->second != get_last_idx())
+      {
+        return false;
+      }
+
+      struct stat st
+      {};
+      if (::fstat(fileno(file), &st) != 0 || st.st_size < 0)
+      {
+        return false;
+      }
+
+      const auto file_size = static_cast<size_t>(st.st_size);
+      const auto expected_positions_bytes =
+        positions.size() * sizeof(positions.at(0));
+      if (
+        total_len > file_size ||
+        file_size - total_len != expected_positions_bytes)
+      {
+        return false;
+      }
+
+      if (positions.front() != sizeof(positions_offset_header_t))
+      {
+        return false;
+      }
+
+      for (size_t i = 1; i < positions.size(); ++i)
+      {
+        if (positions[i] <= positions[i - 1])
+        {
+          return false;
+        }
+      }
+
+      return positions.back() < total_len;
     }
 
     // Returns idx of new entry, and boolean to indicate that file was truncated
@@ -676,16 +747,29 @@ namespace asynchost
     // meantime.
     class CompletedChunkReader
     {
+    public:
+      struct Segment
+      {
+        UniqueFd fd;
+        off_t file_offset = 0;
+        size_t raw_entries_size = 0;
+        size_t virtual_offset = 0;
+      };
+
     private:
       std::vector<uint8_t> header;
       std::vector<uint8_t> positions_table;
-      UniqueFd fd;
-      off_t file_offset = 0;
+      std::vector<Segment> segments;
       size_t raw_entries_size = 0;
       std::string description;
 
-      bool read_entry_bytes(
-        uint8_t* out, size_t size, size_t offset_in_entries) const
+      static bool read_entry_bytes(
+        const UniqueFd& fd,
+        off_t file_offset,
+        uint8_t* out,
+        size_t size,
+        size_t offset_in_entries,
+        const std::string& description)
       {
         ccf::ds::TimeBoundLogger log_if_slow(
           std::format("{} - pread({} bytes)", description, size));
@@ -723,17 +807,34 @@ namespace asynchost
       CompletedChunkReader(
         std::vector<uint8_t>&& header_,
         std::vector<uint8_t>&& positions_table_,
+        std::vector<Segment>&& segments_,
+        size_t raw_entries_size_,
+        std::string description_) :
+        header(std::move(header_)),
+        positions_table(std::move(positions_table_)),
+        segments(std::move(segments_)),
+        raw_entries_size(raw_entries_size_),
+        description(std::move(description_))
+      {}
+
+      CompletedChunkReader(
+        std::vector<uint8_t>&& header_,
+        std::vector<uint8_t>&& positions_table_,
         UniqueFd&& fd_,
         off_t file_offset_,
         size_t raw_entries_size_,
         std::string description_) :
         header(std::move(header_)),
         positions_table(std::move(positions_table_)),
-        fd(std::move(fd_)),
-        file_offset(file_offset_),
         raw_entries_size(raw_entries_size_),
         description(std::move(description_))
-      {}
+      {
+        segments.push_back(Segment{
+          .fd = std::move(fd_),
+          .file_offset = file_offset_,
+          .raw_entries_size = raw_entries_size_,
+          .virtual_offset = header.size()});
+      }
 
       [[nodiscard]] size_t size() const
       {
@@ -771,21 +872,214 @@ namespace asynchost
         copy_overlap(header, 0);
         copy_overlap(positions_table, entries_end);
 
-        const auto overlap_start = std::max(start, entries_start);
-        const auto overlap_end = std::min(end, entries_end);
-        if (
-          overlap_start < overlap_end &&
-          !read_entry_bytes(
-            out.data() + (overlap_start - start),
-            overlap_end - overlap_start,
-            overlap_start - entries_start))
+        for (const auto& seg : segments)
         {
-          return std::nullopt;
+          const auto seg_start = seg.virtual_offset;
+          const auto seg_end = seg_start + seg.raw_entries_size;
+          const auto overlap_start = std::max(start, seg_start);
+          const auto overlap_end = std::min(end, seg_end);
+          if (
+            overlap_start < overlap_end &&
+            !read_entry_bytes(
+              seg.fd,
+              seg.file_offset,
+              out.data() + (overlap_start - start),
+              overlap_end - overlap_start,
+              overlap_start - seg_start,
+              description))
+          {
+            return std::nullopt;
+          }
         }
 
         return out;
       }
     };
+
+    [[nodiscard]] bool append_chunk_segment(
+      size_t from,
+      size_t to,
+      size_t& cumulative_raw_size,
+      std::vector<uint32_t>& out_positions,
+      std::vector<CompletedChunkReader::Segment>& out_segments,
+      bool throw_on_overflow = false) const
+    {
+      if (file == nullptr)
+      {
+        if (throw_on_overflow)
+        {
+          throw std::logic_error(
+            std::format("Ledger file {} is not open", file_name.string()));
+        }
+        return false;
+      }
+
+      const auto [seg_raw_size, end_idx] = entries_size(from, to);
+      if (seg_raw_size == 0 || end_idx != to)
+      {
+        return false;
+      }
+
+      if (
+        cumulative_raw_size >
+          std::numeric_limits<size_t>::max() - seg_raw_size ||
+        sizeof(positions_offset_header_t) >
+          std::numeric_limits<size_t>::max() -
+            (cumulative_raw_size + seg_raw_size))
+      {
+        if (throw_on_overflow)
+        {
+          throw std::logic_error(std::format(
+            "Ledger entry range {}-{} is too large to represent as a chunk",
+            from,
+            to));
+        }
+        return false;
+      }
+
+      const auto new_positions_offset =
+        sizeof(positions_offset_header_t) + cumulative_raw_size + seg_raw_size;
+      if (new_positions_offset > std::numeric_limits<uint32_t>::max())
+      {
+        if (throw_on_overflow)
+        {
+          throw std::logic_error(std::format(
+            "Ledger entry range {}-{} is too large to represent as a chunk",
+            from,
+            to));
+        }
+        return false;
+      }
+
+      const auto first_position = positions.at(from - start_idx);
+      const auto virtual_offset =
+        sizeof(positions_offset_header_t) + cumulative_raw_size;
+      for (size_t idx = from; idx <= to; ++idx)
+      {
+        const auto pos_in_file = positions.at(idx - start_idx);
+        if (pos_in_file < first_position)
+        {
+          return false;
+        }
+        const auto relative_position =
+          virtual_offset + (pos_in_file - first_position);
+        if (relative_position > std::numeric_limits<uint32_t>::max())
+        {
+          if (throw_on_overflow)
+          {
+            throw std::logic_error(std::format(
+              "Entry {} offset is too large to represent in a ledger chunk",
+              idx));
+          }
+          return false;
+        }
+
+        out_positions.push_back(static_cast<uint32_t>(relative_position));
+      }
+
+      UniqueFd fd(::dup(fileno(file)));
+      if (fd.get() < 0)
+      {
+        if (throw_on_overflow)
+        {
+          throw std::logic_error(std::format(
+            "Failed to duplicate descriptor for ledger file {}: {}",
+            file_name.string(),
+            ccf::nonstd::strerror(errno)));
+        }
+        return false;
+      }
+
+      out_segments.push_back(CompletedChunkReader::Segment{
+        .fd = std::move(fd),
+        .file_offset = static_cast<off_t>(first_position),
+        .raw_entries_size = seg_raw_size,
+        .virtual_offset = virtual_offset});
+      cumulative_raw_size += seg_raw_size;
+      return true;
+    }
+
+    [[nodiscard]] bool entries_byte_equal(
+      const LedgerFile& other, size_t from, size_t to) const
+    {
+      if (
+        file == nullptr || other.file == nullptr || from == 0 || to < from ||
+        from < start_idx || to > get_last_idx() || from < other.start_idx ||
+        to > other.get_last_idx())
+      {
+        return false;
+      }
+
+      for (size_t idx = from; idx <= to; ++idx)
+      {
+        const auto [sz_a, end_a] = entries_size(idx, idx);
+        const auto [sz_b, end_b] = other.entries_size(idx, idx);
+        if (sz_a == 0 || end_a != idx || sz_a != sz_b)
+        {
+          return false;
+        }
+      }
+
+      const auto [total_bytes, end_a] = entries_size(from, to);
+      const auto [total_bytes_b, end_b] = other.entries_size(from, to);
+      if (
+        total_bytes == 0 || end_a != to || end_b != to ||
+        total_bytes != total_bytes_b)
+      {
+        return false;
+      }
+
+      static constexpr size_t compare_chunk_size = size_t{64} * 1024;
+      std::vector<uint8_t> buf_a(std::min(total_bytes, compare_chunk_size));
+      std::vector<uint8_t> buf_b(buf_a.size());
+
+      auto off_a = static_cast<off_t>(positions.at(from - start_idx));
+      auto off_b = static_cast<off_t>(other.positions.at(from - other.start_idx));
+      size_t remaining = total_bytes;
+
+      const auto pread_exact = [](int fd, uint8_t* dst, size_t n, off_t off) {
+        size_t done = 0;
+        while (done < n)
+        {
+          const auto rc =
+            ::pread(fd, dst + done, n - done, off + static_cast<off_t>(done));
+          if (rc < 0)
+          {
+            if (errno == EINTR)
+            {
+              continue;
+            }
+            return false;
+          }
+          if (rc == 0)
+          {
+            return false;
+          }
+          done += static_cast<size_t>(rc);
+        }
+        return true;
+      };
+
+      while (remaining > 0)
+      {
+        const auto step = std::min(remaining, buf_a.size());
+        if (
+          !pread_exact(fileno(file), buf_a.data(), step, off_a) ||
+          !pread_exact(fileno(other.file), buf_b.data(), step, off_b))
+        {
+          return false;
+        }
+        if (std::memcmp(buf_a.data(), buf_b.data(), step) != 0)
+        {
+          return false;
+        }
+        remaining -= step;
+        off_a += static_cast<off_t>(step);
+        off_b += static_cast<off_t>(step);
+      }
+
+      return true;
+    }
 
     // Materialises the header and positions table of a completed chunk
     // containing exactly the entries [from, to], and duplicates the file
@@ -2179,6 +2473,213 @@ namespace asynchost
       }
 
       return file->make_completed_chunk_reader(from, to);
+    }
+
+    [[nodiscard]] static std::optional<LedgerFile::CompletedChunkReader>
+    make_completed_chunk_reader_from_files(
+      size_t from,
+      size_t to,
+      const std::vector<std::shared_ptr<LedgerFile>>& candidate_files,
+      const std::string& description)
+    {
+      if (from == 0 || to < from || candidate_files.empty())
+      {
+        return std::nullopt;
+      }
+
+      for (const auto& f : candidate_files)
+      {
+        if (f == nullptr || !f->has_valid_committed_positions())
+        {
+          return std::nullopt;
+        }
+      }
+
+      const auto entry_count = to - from + 1;
+      size_t cumulative_raw_size = 0;
+      std::vector<uint32_t> relative_positions;
+      relative_positions.reserve(entry_count);
+      std::vector<LedgerFile::CompletedChunkReader::Segment> segments;
+
+      size_t idx = from;
+      while (idx <= to)
+      {
+        std::shared_ptr<LedgerFile> best = nullptr;
+        for (const auto& f : candidate_files)
+        {
+          if (f->get_start_idx() <= idx && idx <= f->get_last_idx())
+          {
+            if (best == nullptr || f->get_last_idx() > best->get_last_idx())
+            {
+              best = f;
+            }
+          }
+        }
+
+        if (best == nullptr)
+        {
+          // Gap within [from, to]
+          return std::nullopt;
+        }
+
+        const auto seg_from = idx;
+        const auto seg_to = std::min(to, best->get_last_idx());
+
+        for (const auto& other : candidate_files)
+        {
+          if (other.get() == best.get())
+          {
+            continue;
+          }
+
+          const auto overlap_from = std::max(seg_from, other->get_start_idx());
+          const auto overlap_to = std::min(seg_to, other->get_last_idx());
+          if (
+            overlap_from <= overlap_to &&
+            !best->entries_byte_equal(*other, overlap_from, overlap_to))
+          {
+            // Conflicting overlap within [from, to]
+            return std::nullopt;
+          }
+        }
+
+        if (!best->append_chunk_segment(
+              seg_from,
+              seg_to,
+              cumulative_raw_size,
+              relative_positions,
+              segments))
+        {
+          return std::nullopt;
+        }
+
+        idx = seg_to + 1;
+      }
+
+      const auto positions_offset = sizeof(size_t) + cumulative_raw_size;
+      if (
+        positions_offset > std::numeric_limits<uint32_t>::max() ||
+        entry_count > (std::numeric_limits<size_t>::max() - positions_offset) /
+            sizeof(uint32_t))
+      {
+        return std::nullopt;
+      }
+
+      std::vector<uint8_t> header(sizeof(size_t));
+      {
+        auto* out = header.data();
+        auto remaining = header.size();
+        serialized::write(out, remaining, positions_offset);
+      }
+
+      std::vector<uint8_t> positions_table(entry_count * sizeof(uint32_t));
+      {
+        auto* out = positions_table.data();
+        auto remaining = positions_table.size();
+        for (const auto pos : relative_positions)
+        {
+          serialized::write(out, remaining, pos);
+        }
+      }
+
+      return LedgerFile::CompletedChunkReader(
+        std::move(header),
+        std::move(positions_table),
+        std::move(segments),
+        cumulative_raw_size,
+        description);
+    }
+
+    [[nodiscard]] std::optional<LedgerFile::CompletedChunkReader>
+    open_committed_ledger_range(size_t from, size_t to)
+    {
+      ccf::ds::MutexGuard guard(state_lock);
+
+      if (from == 0 || to < from || to > end_of_committed_files_idx.load())
+      {
+        return std::nullopt;
+      }
+
+      std::vector<std::shared_ptr<LedgerFile>> candidate_files;
+      const auto find_cached = [&](const fs::path& dir, const std::string& name)
+        -> std::shared_ptr<LedgerFile> {
+        for (const auto& f : files_read_cache)
+        {
+          if (f->get_dir() == dir && f->get_file_name() == name)
+          {
+            return f;
+          }
+        }
+        return nullptr;
+      };
+
+      const auto collect_dir = [&](const fs::path& dir) -> bool {
+        std::error_code ec;
+        if (!fs::is_directory(dir, ec))
+        {
+          return true;
+        }
+        for (const auto& entry : fs::directory_iterator(dir, ec))
+        {
+          if (ec)
+          {
+            return false;
+          }
+          if (!entry.is_regular_file(ec))
+          {
+            continue;
+          }
+          const auto file_name = entry.path().filename().string();
+          const auto range =
+            ccf::ledger::get_ledger_committed_range_from_file_name(file_name);
+          if (!range.has_value() || range->second < from || range->first > to)
+          {
+            continue;
+          }
+
+          auto cached = find_cached(dir, file_name);
+          if (cached != nullptr)
+          {
+            candidate_files.push_back(std::move(cached));
+            continue;
+          }
+
+          try
+          {
+            candidate_files.push_back(
+              std::make_shared<LedgerFile>(dir, file_name));
+          }
+          catch (const std::exception& e)
+          {
+            LOG_FAIL_FMT(
+              "Failed to open committed ledger file {} for range {} to {}: {}",
+              (dir / file_name).string(),
+              from,
+              to,
+              e.what());
+            return false;
+          }
+        }
+        return !ec;
+      };
+
+      if (!collect_dir(ledger_dir))
+      {
+        return std::nullopt;
+      }
+      for (const auto& ro_dir : read_ledger_dirs)
+      {
+        if (!collect_dir(ro_dir))
+        {
+          return std::nullopt;
+        }
+      }
+
+      return make_completed_chunk_reader_from_files(
+        from,
+        to,
+        candidate_files,
+        std::format("Reading committed ledger range {} to {}", from, to));
     }
 
     [[nodiscard]] size_t get_init_idx()

@@ -159,6 +159,13 @@ More than one contiguous committed prefix can be available.
 For example, physical chunking may have produced unsuffixed files ``ledger_101-150`` and ``ledger_151-200`` before the commit watermark catches up to 200.
 The API preserves these physical boundaries and can expose ``ledger_101-150.committed_prefix`` followed by ``ledger_151-200.committed_prefix``.
 
+Committed Ledger Ranges
+^^^^^^^^^^^^^^^^^^^^^^^
+
+Clients that already hold a shorter committed prefix of a chunk (for example, ``ledger_22-25.committed``) when a peer holds a longer chunk (such as ``ledger_22-28.committed``) can opt in to :http:GET:`/node/ledger_range` and :http:HEAD:`/node/ledger_range` with ``from`` and ``to`` query parameters (for example, ``/node/ledger_range?from=26&to=28``).
+The endpoint returns a synthetic chunk containing only the requested sequence-number interval across committed files, using ``x-ms-ccf-ledger-chunk-kind: committed-range`` and supporting ``Range``, ``ETag`` / ``If-None-Match``, and ``Want-Repr-Digest`` / ``Repr-Digest`` headers.
+Clients can fetch only the missing tail entries, reconstruct the full canonical chunk locally, and verify its full ``Repr-Digest`` before replacing the shorter file.
+
 Want-Repr-Digest and Repr-Digest
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
